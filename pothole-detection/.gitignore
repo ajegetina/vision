@@ -9,7 +9,6 @@ env/
 .env
 
 # Project Output
-segmentation_results/
 debug_output/
 *.csv
 # Keep the specific deliverable report.csv if needed, otherwise ignore all csvs:
