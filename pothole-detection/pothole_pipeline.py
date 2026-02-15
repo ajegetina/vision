@@ -54,18 +54,21 @@ class PotholePipeline:
         self.pixels_per_cm = self.config.get('pixels_per_cm', 10)
         
         # Area thresholds in cm²
-        self.min_area_cm2 = self.config.get('min_area_cm2', 5)
-        self.max_area_cm2 = self.config.get('max_area_cm2', 5000)
+        self.min_area_cm2 = self.config.get('min_area_cm2', 4)
+        self.max_area_cm2 = self.config.get('max_area_cm2', 20000)
         
         # Convert to pixels for segmentation engine
         min_area_px = self.min_area_cm2 * (self.pixels_per_cm ** 2)
         max_area_px = self.max_area_cm2 * (self.pixels_per_cm ** 2)
         
         # Initialize components
-        self.segmentation = SegmentationEngine({
+        self.debug = self.config.get('debug', False)
+        engine_config = {
             'min_area_px': min_area_px,
-            'max_area_px': max_area_px
-        })
+            'max_area_px': max_area_px,
+            'debug': self.debug
+        }
+        self.segmentation = SegmentationEngine(config=engine_config)
         
         self.area_calc = AreaCalculator(pixels_per_cm=self.pixels_per_cm)
         
@@ -198,13 +201,25 @@ class PotholePipeline:
         Returns:
             List of all pothole records
         """
-        input_path = Path(input_dir)
-        
-        # Get all image files
-        image_files = sorted([
-            f for f in input_path.glob('*')
-            if f.suffix.lower() in ['.jpg', '.jpeg', '.png', '.bmp']
-        ])
+        image_files = []
+        if os.path.isfile(input_dir):
+             # Handle single file input
+             path = Path(input_dir)
+             if path.suffix.lower() in ['.jpg', '.jpeg', '.png']:
+                 image_files = [path]
+             else:
+                 print(f"Error: Unsupported file type: {input_dir}")
+                 return []
+        else:
+            # Handle directory input
+            input_path = Path(input_dir)
+            if not input_path.exists():
+                print(f"Error: Input directory not found: {input_dir}")
+                return []
+                
+            image_files = sorted(input_path.glob('*.jpg')) + \
+                          sorted(input_path.glob('*.png')) + \
+                          sorted(input_path.glob('*.jpeg'))
         
         if not image_files:
             print(f"No images found in {input_dir}")
@@ -386,11 +401,11 @@ Examples:
                         default=10.0,
                         help='Pixels per cm (default: 10)')
     parser.add_argument('--min-area', type=float,
-                        default=5.0,
-                        help='Minimum pothole area in cm² (default: 5)')
+                        default=4.0,
+                        help='Minimum pothole area in cm² (default: 4)')
     parser.add_argument('--max-area', type=float,
-                        default=5000.0,
-                        help='Maximum pothole area in cm² (default: 5000)')
+                        default=20000.0,
+                        help='Maximum pothole area in cm² (default: 20000)')
     parser.add_argument('--no-viz', action='store_true',
                         help='Skip visualization generation')
     
