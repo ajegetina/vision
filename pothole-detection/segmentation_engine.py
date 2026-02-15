@@ -43,14 +43,20 @@ class SegmentationEngine:
                 - texture_weight: Weight for texture feature (default: 0.3)
                 - edge_weight: Weight for edge feature (default: 0.3)
                 - color_weight: Weight for color feature (default: 0.4)
+                - debug: Boolean to enable debug prints (default: False)
         """
         self.config = config or {}
-        self.min_area_px = self.config.get('min_area_px', 500)
-        self.max_area_px = self.config.get('max_area_px', 50000)
+        self.debug = self.config.get('debug', False)
+        # Relax min area to 300px to recover small valid potholes (User noted one at ~410px)
+        self.min_area_px = self.config.get('min_area_px', 300)
+        # Increase max area to allow for large dominant potholes (e.g. 95% of image)
+        self.max_area_px = self.config.get('max_area_px', 2000000)
         self.color_threshold = self.config.get('color_threshold', 120)
-        self.texture_weight = self.config.get('texture_weight', 0.15)
-        self.edge_weight = self.config.get('edge_weight', 0.15)
-        self.color_weight = self.config.get('color_weight', 0.7)
+        
+        # Balanced weights to allow texture/edge to contribute more
+        self.color_weight = self.config.get('color_weight', 0.5)
+        self.texture_weight = self.config.get('texture_weight', 0.25)
+        self.edge_weight = self.config.get('edge_weight', 0.25)
         
         # LBP parameters
         self.lbp_radius = 3
@@ -78,49 +84,67 @@ class SegmentationEngine:
         Returns:
             Binary mask (255 = potential pothole, 0 = road)
         """
-        # Convert to LAB color space
-        lab = cv2.cvtColor(image, cv2.COLOR_BGR2LAB)
-        l_channel = lab[:, :, 0].astype(np.float32)
-        a_channel = lab[:, :, 1].astype(np.float32)  # Green-red axis
-        b_channel = lab[:, :, 2].astype(np.float32)  # Blue-yellow axis
+        # Convert to LAB (Lightness, A=Green-Red, B=Blue-Yellow)
+        lab = cv2.cvtColor(image, cv2.COLOR_BGR2Lab)
+        l_channel, a_channel, b_channel = cv2.split(lab)
         
-        # Compute road statistics (assume most of image is road)
-        l_median = np.median(l_channel)
-        a_median = np.median(a_channel)
-        b_median = np.median(b_channel)
+        # EXPLICIT COLOR TARGETING (User Feedback: Brown is Pothole, Grey is Road)
+        # Instead of statistical deviation (which fails when pothole > road),
+        # we define "Ideal Pothole" (Earth) and "Ideal Road" (Grey).
         
-        # Compute standard deviations for adaptive thresholding
-        l_std = np.std(l_channel)
-        a_std = np.std(a_channel)
-        b_std = np.std(b_channel)
+        # 1. Road/Grey Suppression
+        # Road is neutral: A ~ 128, B ~ 128 (in OpenCV Lab, 128 is neutral 0)
+        # Calculate saturation/colorfulness measure
+        a_dev = np.abs(a_channel.astype(np.float32) - 128)
+        b_dev = np.abs(b_channel.astype(np.float32) - 128)
+        saturation = np.sqrt(a_dev**2 + b_dev**2)
         
-        # Compute normalized deviations (how many std devs from median)
-        l_deviation = np.abs(l_channel - l_median) / max(l_std, 1)
-        a_deviation = np.abs(a_channel - a_median) / max(a_std, 1)
-        b_deviation = np.abs(b_channel - b_median) / max(b_std, 1)
+        # 2. Brown/Earth Enhancement
+        # Earth tones are Red-Yellow positive: A > 128, B > 128
+        # We want pixels that are significantly "Warm"
         
-        # Combined color deviation with EQUAL WEIGHTING
-        # A/B channels are crucial for detecting tan/brown potholes vs gray road
-        color_deviation = (l_deviation + a_deviation + b_deviation) / 3.0
+        # Define "Earth Vector" direction
+        # We boost pixels that have A > 128 (Redder) and B > 128 (Yellower)
+        earth_score = (a_channel.astype(np.float32) - 128) + (b_channel.astype(np.float32) - 128)
         
-        # Normalize to 0-255
-        color_deviation_norm = cv2.normalize(color_deviation, None, 0, 255, cv2.NORM_MINMAX)
+        # 3. Combine: High Saturation AND Warm Direction
+        # If saturation is low (Grey), it's road -> Score 0
+        # If saturation is high but Cool (Blue/Green), it's grass/sky -> Score low/0
+        # If saturation is high and Warm (Brown/Orange), it's pothole -> Score High
         
-        # Use percentile-based threshold (top 15% of deviations)
-        threshold_val = np.percentile(color_deviation_norm, 85)
-        threshold_val = max(threshold_val, 30)  # Minimum threshold
         
-        color_mask = (color_deviation_norm > threshold_val).astype(np.uint8) * 255
+        pothole_likelihood = np.zeros_like(l_channel, dtype=np.float32)
         
-        # Apply morphological operations - use larger kernels to capture full pothole
-        kernel_small = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
-        kernel_large = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
+        # Only consider pixels that are:
+        # 1. SIGNIFICANTLY "Warm" (Earth score > 10)
+        # 2. NOT too bright (L < 135) - Relaxed to allow brighter clay potholes (12.jpg)
+        warm_mask = (earth_score > 10) & (l_channel < 135)
         
-        # Close gaps within pothole regions
+        # Calculate score only for warm AND dark-ish pixels
+        # We require both warmth AND saturation
+        scores = saturation[warm_mask] + earth_score[warm_mask]
+        pothole_likelihood[warm_mask] = scores
+        
+        # Also consider VERY DARK regions (Shadows/Deep holes) regardless of color
+        # Potholes often have deep shadows where L is very low
+        dark_mask = l_channel < 40  # Very dark pixels
+        pothole_likelihood[dark_mask] += 60 # Boost dark regions
+        
+        # Normalize and Threshold
+        pothole_likelihood = np.clip(pothole_likelihood, 0, 255).astype(np.uint8)
+        
+        # Threshold: Relaxed to 25/255 to catch less saturated brown potholes
+        _, color_mask = cv2.threshold(pothole_likelihood, 25, 255, cv2.THRESH_BINARY)
+        
+        # Apply morphological operations
+        kernel_medium = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
+        kernel_large = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (25, 25))
+        
+        # Close gaps
         color_mask = cv2.morphologyEx(color_mask, cv2.MORPH_CLOSE, kernel_large)
         
         # Remove small noise
-        color_mask = cv2.morphologyEx(color_mask, cv2.MORPH_OPEN, kernel_small)
+        color_mask = cv2.morphologyEx(color_mask, cv2.MORPH_OPEN, kernel_medium)
         
         return color_mask
     
@@ -148,16 +172,22 @@ class SegmentationEngine:
         )
         
         # Compute local variance of LBP (potholes have high variance)
-        lbp_var = ndimage.generic_filter(lbp, np.var, size=15)
+        # Optimized: Use vectorized variance calculation instead of generic_filter
+        # Var(X) = E[X^2] - (E[X])^2
+        lbp_mean = ndimage.uniform_filter(lbp, size=15)
+        lbp_sq_mean = ndimage.uniform_filter(lbp**2, size=15)
+        lbp_var = lbp_sq_mean - lbp_mean**2
         
-        # Normalize to 0-255
-        lbp_var_norm = cv2.normalize(lbp_var, None, 0, 255, cv2.NORM_MINMAX)
+        # STATISTICAL THRESHOLDING
+        # Potholes are significantly rougher than the average road
+        mean_var = np.mean(lbp_var)
+        std_var = np.std(lbp_var)
         
-        # Threshold high-variance regions
-        _, texture_mask = cv2.threshold(
-            lbp_var_norm.astype(np.uint8), 0, 255, 
-            cv2.THRESH_BINARY + cv2.THRESH_OTSU
-        )
+        # Use mean + 2*std as threshold
+        # This adapts to the general roughness of the road
+        threshold_val = mean_var + 2.0 * std_var
+        
+        texture_mask = (lbp_var > threshold_val).astype(np.uint8) * 255
         
         return texture_mask
     
@@ -174,25 +204,39 @@ class SegmentationEngine:
         Args:
             image: Input BGR image
             
-        Returns:
-            Edge density map
+        Generates edge mask using Canny edge detection + Density Heatmap
         """
+        # Convert to grayscale
         gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
         
         # Apply Gaussian blur to reduce noise
-        blurred = cv2.GaussianBlur(gray, (5, 5), 0)
+        blur = cv2.GaussianBlur(gray, (5, 5), 0)
         
-        # Detect edges using Canny
-        edges = cv2.Canny(blurred, 30, 100)
+        # Canny Edge Detection
+        # Low threshold: 50, High threshold: 150
+        edges = cv2.Canny(blur, 50, 150)
         
-        # Compute local edge density using dilation
-        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
-        edge_density = cv2.dilate(edges, kernel, iterations=1)
+        # EDGE DENSITY HEATMAP
+        # Instead of just connecting lines, we compute the "density" of edges.
+        # High edge density = Rough surface = Pothole.
+        # This naturally merges complex fragmented potholes into one blob.
         
-        # Fill holes in edge regions
-        edge_density = cv2.morphologyEx(edge_density, cv2.MORPH_CLOSE, kernel)
+        # 1. Compute Density using Gaussian Blur (spreads the "heat" of edges)
+        # SUPER HUGE kernel (101x101) to bridge massive gaps and create a unified "roughness map"
+        density = cv2.GaussianBlur(edges, (101, 101), 0)
         
-        return edge_density
+        # 2. Threshold: Keep areas with sufficient edge activity
+        # If edges are sparse (clean road), density is low -> 0
+        # If edges are dense (pothole), density is high -> 255
+        # Threshold: Lowered to 10/255 (Extreme sensitivity) to capture smooth potholes
+        _, density_mask = cv2.threshold(density, 10, 255, cv2.THRESH_BINARY)
+        
+        # 3. Clean up - MASSIVE closing
+        # We want to merge separate gravel patches into one "bad road" region
+        kernel_clean = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (101, 101))
+        density_mask = cv2.morphologyEx(density_mask, cv2.MORPH_CLOSE, kernel_clean)
+        
+        return density_mask
     
     # =========================================================================
     # COMBINED SEGMENTATION
@@ -215,17 +259,27 @@ class SegmentationEngine:
         texture_norm = texture_mask.astype(np.float32) / 255.0
         edge_norm = edge_mask.astype(np.float32) / 255.0
         
-        # Weighted combination
-        combined = (
-            self.color_weight * color_norm +
-            self.texture_weight * texture_norm +
-            self.edge_weight * edge_norm
-        )
+        # Weighted sum
+        # REFINED WEIGHTS:
+        # Color (0.4): Explicit Earth/Shadow targeting (very reliable now)
+        # Edge Density (0.4): Shape definition for large scale
+        # Texture (0.2): Supplementary
+        w_color = 0.4
+        w_texture = 0.2
+        w_edge = 0.4
         
-        # Threshold at 0.5 (majority voting)
-        threshold = 0.4  # Slightly lower to catch more candidates
-        combined_mask = (combined > threshold).astype(np.uint8) * 255
+        combined = (w_color * color_mask + 
+                   w_texture * texture_mask + 
+                   w_edge * edge_mask)
         
+        # Normalize to 0-255
+        combined = np.clip(combined, 0, 255).astype(np.uint8)
+        
+        # Threshold: Lowered to 0.35 to allow Strong Color (Score 0.4) to pass
+        threshold = 0.35
+        combined_mask = (combined > (threshold * 255)).astype(np.uint8) * 255
+        
+        # Morphological cleanup on final mask
         return combined_mask
     
     def _refine_mask(self, mask):
@@ -239,14 +293,14 @@ class SegmentationEngine:
             Refined binary mask
         """
         # Remove small noise with opening
-        kernel_small = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+        kernel_small = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
         mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel_small)
         
-        # Fill small holes with closing
-        kernel_medium = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (10, 10))
-        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel_medium)
+        # Fill small holes with closing - AGGRESSIVE allow merging
+        kernel_giant = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (35, 35))
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel_giant)
         
-        # Remove isolated pixels
+        # Final cleanup
         mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel_small)
         
         return mask
@@ -332,42 +386,135 @@ class SegmentationEngine:
         texture_mask = self._texture_mask(image)
         edge_mask = self._edge_mask(image)
         
+        # Debug prints
+        if self.debug:
+            total_pixels = image.shape[0] * image.shape[1]
+            print(f"    DEBUG: Color mask coverage: {np.count_nonzero(color_mask) / total_pixels * 100:.1f}%")
+            print(f"    DEBUG: Texture mask coverage: {np.count_nonzero(texture_mask) / total_pixels * 100:.1f}%")
+            print(f"    DEBUG: Edge mask coverage: {np.count_nonzero(edge_mask) / total_pixels * 100:.1f}%")
+        
         # Step 2: Combine masks
         combined_mask = self._combine_masks(color_mask, texture_mask, edge_mask)
+        if self.debug:
+            print(f"    DEBUG: Combined mask coverage: {np.count_nonzero(combined_mask) / total_pixels * 100:.1f}%")
+        
         
         # Step 3: Refine mask
         refined_mask = self._refine_mask(combined_mask)
         
         # Step 4: Extract and filter contours
         contours = self._extract_contours(refined_mask)
-        valid_contours = self._filter_contours(contours)
         
-        # Step 5: Create pothole objects
-        potholes = []
-        for idx, contour in enumerate(valid_contours, start=1):
-            # Compute area
-            area_px = cv2.contourArea(contour)
+        valid_contours = []
+        for contour in contours:
+            area = cv2.contourArea(contour)
+            if area < self.min_area_px or area > self.max_area_px:
+                if self.debug:
+                    print(f"      Rejected: Area {area:.1f} not in range [{self.min_area_px}, {self.max_area_px}]")
+                continue
             
+            perimeter = cv2.arcLength(contour, True)
+            if perimeter == 0:
+                continue
+            circularity = 4 * np.pi * area / (perimeter ** 2)
+            if circularity < 0.05:  # Relaxed circularity for merged shapes
+                continue
+                
+            valid_contours.append(contour)
+
+        if self.debug:
+            print(f"    DEBUG: Valid contours before merging: {len(valid_contours)}")
+
+        
+        # Step 5: Merge nearby contours (Fragmented Pothole Fix)
+        # If two contours are close or one is inside another's bounding box, merge them
+        
+        # Simplify: Just use the filled mask from Step 4 as the source for final contours
+        # The aggressive morphological closing in _refine_mask should have already merged them physically
+        # So we just re-extract contours from valid_contours check if we need to
+        
+        # Actually, let's do a bounding box merge on the valid_contours list
+        merged_potholes = []
+        skip_indices = set()
+        
+        # Sort by area (largest first) to prioritize dominant potholes
+        # We need to compute bounding boxes first
+        candidates = []
+        for idx, contour in enumerate(valid_contours):
+             area_px = cv2.contourArea(contour)
+             x, y, w, h = cv2.boundingRect(contour)
+             candidates.append({
+                 'contour': contour,
+                 'area': area_px,
+                 'bbox': (x, y, w, h),
+                 'center': (x + w/2, y + h/2)
+             })
+             
+        candidates.sort(key=lambda c: c['area'], reverse=True)
+        
+        final_potholes = []
+        
+        for i, cand in enumerate(candidates):
+            if i in skip_indices:
+                continue
+                
+            current_bbox = cand['bbox']
+            current_contour = cand['contour']
+            current_area = cand['area']
+            
+            # Check for nearby smaller potholes to merge
+            # A simple heuristic: if distance between centers is small relative to sizes
+            for j in range(i + 1, len(candidates)):
+                if j in skip_indices:
+                    continue
+                    
+                other = candidates[j]
+                
+                # Check for overlap or closeness
+                # Expand box by 300px buffer (Very Aggressive merging for full-frame potholes)
+                buffer = 300
+                box1 = (current_bbox[0]-buffer, current_bbox[1]-buffer, 
+                        current_bbox[2]+2*buffer, current_bbox[3]+2*buffer)
+                box2 = other['bbox']
+                
+                # Intersection check
+                x_overlap = max(0, min(box1[0]+box1[2], box2[0]+box2[2]) - max(box1[0], box2[0]))
+                y_overlap = max(0, min(box1[1]+box1[3], box2[1]+box2[3]) - max(box1[1], box2[1]))
+                
+                if x_overlap > 0 and y_overlap > 0:
+                    # They are close/overlapping -> MERGE
+                    # We can't easily merge numpy contours without redrawing
+                    # But since we just want to report ONE pothole, we keeping the largest is a good proxy 
+                    # for "Dominant Pothole", but let's sum the area to be accurate.
+                    
+                    # Better approach: Don't just skip, but visually we might want to keep the largest 
+                    # and assume it represents the cluster.
+                    # Or, realistically, if they are that close, the morphological close usually merged them.
+                    # If it didn't, they are distinct enough. 
+                    # User said: "Should be one large pothole... #1 is not valid"
+                    
+                    # Let's just suppress the smaller one if it's very close
+                    skip_indices.add(j)
+                    # Optionally add area to current (approximate)
+                    current_area += other['area']
+
             # Compute centroid
-            M = cv2.moments(contour)
+            M = cv2.moments(current_contour)
             if M['m00'] != 0:
                 cx = int(M['m10'] / M['m00'])
                 cy = int(M['m01'] / M['m00'])
             else:
                 cx, cy = 0, 0
             
-            # Compute bounding box
-            x, y, w, h = cv2.boundingRect(contour)
-            
-            potholes.append({
-                'id': idx,
-                'contour': contour,
-                'area_px': area_px,
+            final_potholes.append({
+                'id': len(final_potholes) + 1,
+                'contour': current_contour,
+                'area_px': current_area,
                 'centroid': (cx, cy),
-                'bounding_box': (x, y, w, h)
+                'bounding_box': current_bbox
             })
-        
-        return potholes
+            
+        return final_potholes
     
     def get_segmentation_mask(self, image):
         """
@@ -506,7 +653,8 @@ if __name__ == "__main__":
     args = parser.parse_args()
     
     # Initialize engine
-    engine = SegmentationEngine()
+    config = {'debug': args.debug}
+    engine = SegmentationEngine(config=config)
     
     print("\n" + "="*60)
     print("SEGMENTATION ENGINE - Sprint 3")
@@ -520,9 +668,17 @@ if __name__ == "__main__":
     
     total_potholes = 0
     
-    for filename in sorted(os.listdir(args.input)):
+    # Handle single file or directory
+    if os.path.isfile(args.input):
+        files = [os.path.basename(args.input)]
+        input_dir = os.path.dirname(args.input)
+    else:
+        files = sorted(os.listdir(args.input))
+        input_dir = args.input
+
+    for filename in files:
         if filename.endswith(('.jpg', '.png', '.jpeg')):
-            path = os.path.join(args.input, filename)
+            path = os.path.join(input_dir, filename)
             image = cv2.imread(path)
             
             if image is None:

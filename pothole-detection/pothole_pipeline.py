@@ -70,6 +70,83 @@ class PotholePipeline:
         self.area_calc = AreaCalculator(pixels_per_cm=self.pixels_per_cm)
         
         self.save_viz = self.config.get('save_visualizations', True)
+
+    def process_video(self, video_path, output_csv, viz_dir=None):
+        """
+        Process a video file frame by frame.
+        
+        Args:
+            video_path: Path to video file
+            output_csv: Path to output CSV file
+            viz_dir: Optional directory for visualizations
+            
+        Returns:
+            List of all pothole records
+        """
+        cap = cv2.VideoCapture(video_path)
+        if not cap.isOpened():
+            print(f"Error: Could not open video {video_path}")
+            return []
+
+        # Create visualization directory
+        if self.save_viz and viz_dir:
+            os.makedirs(viz_dir, exist_ok=True)
+        
+        all_records = []
+        frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        print(f"\nProcessing video: {video_path} ({frame_count} frames)")
+        print("-" * 60)
+        
+        frame_idx = 0
+        while True:
+            ret, frame = cap.read()
+            if not ret:
+                break
+                
+            frame_id = f"frame_{frame_idx:04d}"
+            
+            # Process frame
+            records = self.process_frame(frame, frame_id)
+            all_records.extend(records)
+            
+            # Print progress every 10 frames or if pothole found
+            if records or frame_idx % 10 == 0:
+                if records:
+                    areas = [r['area_cm2'] for r in records]
+                    print(f"  [OK] Frame {frame_idx}: {len(records)} pothole(s), "
+                          f"areas: {', '.join(f'{a:.1f}cm²' for a in areas)}")
+                else:
+                    if frame_idx % 50 == 0:
+                        print(f"  Processing frame {frame_idx}/{frame_count}...")
+            
+            # Save visualization
+            if self.save_viz and viz_dir:
+                # Create pothole list for visualization
+                potholes_viz = [{
+                    'id': r['pothole_id'],
+                    'contour': r['contour'],
+                    'area_px': r['area_px'],
+                    'centroid': (r['center_x'], r['center_y'])
+                } for r in records if r['frame_id'] == frame_id]
+                
+                annotated = self._draw_annotated(frame, potholes_viz)
+                viz_path = os.path.join(viz_dir, f'annotated_{frame_id}.jpg')
+                cv2.imwrite(viz_path, annotated)
+            
+            frame_idx += 1
+            
+        cap.release()
+        
+        # Write CSV
+        self._write_csv(output_csv, all_records)
+        
+        print("-" * 60)
+        print(f"Total potholes detected: {len(all_records)}")
+        print(f"Report saved to: {output_csv}")
+        if self.save_viz and viz_dir:
+            print(f"Visualizations saved to: {viz_dir}")
+        
+        return all_records
     
     def process_frame(self, image, frame_id):
         """
@@ -296,7 +373,9 @@ Examples:
     
     parser.add_argument('--input', '-i', type=str,
                         default='pothole-frames-restored',
-                        help='Input directory with restored frames')
+                        help='Input directory with restored frames OR video file')
+    parser.add_argument('--video', type=str,
+                        help='Input video file (alternative to --input)')
     parser.add_argument('--output', '-o', type=str,
                         default='pothole_report.csv',
                         help='Output CSV file path')
@@ -321,7 +400,10 @@ Examples:
     print("\n" + "="*60)
     print("POTHOLE DETECTION PIPELINE - Sprint 3 Final Deliverable")
     print("="*60)
-    print(f"\nInput:  {args.input}")
+    print("POTHOLE DETECTION PIPELINE - Sprint 3 Final Deliverable")
+    print("="*60)
+    input_source = args.video if args.video else args.input
+    print(f"\nInput:  {input_source}")
     print(f"Output: {args.output}")
     print(f"Scale:  {args.scale} pixels/cm")
     print(f"Min area: {args.min_area} cm²")
@@ -339,7 +421,14 @@ Examples:
     
     # Process frames
     viz_dir = args.viz_dir if not args.no_viz else None
-    records = pipeline.process_directory(args.input, args.output, viz_dir)
+    
+    if args.video:
+        records = pipeline.process_video(args.video, args.output, viz_dir)
+    elif os.path.isfile(args.input) and args.input.lower().endswith(('.mp4', '.avi', '.mov')):
+         # Allow passing video file to --input
+        records = pipeline.process_video(args.input, args.output, viz_dir)
+    else:
+        records = pipeline.process_directory(args.input, args.output, viz_dir)
     
     # Print summary
     summary = pipeline.generate_summary(records)
