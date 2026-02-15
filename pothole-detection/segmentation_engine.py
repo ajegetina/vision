@@ -48,7 +48,7 @@ class SegmentationEngine:
         self.config = config or {}
         self.debug = self.config.get('debug', False)
         # Relax min area to 300px to recover small valid potholes (User noted one at ~410px)
-        self.min_area_px = self.config.get('min_area_px', 300)
+        self.min_area_px = self.config.get('min_area_px', 400)
         # Increase max area to allow for large dominant potholes (e.g. 95% of image)
         self.max_area_px = self.config.get('max_area_px', 2000000)
         self.color_threshold = self.config.get('color_threshold', 120)
@@ -117,8 +117,8 @@ class SegmentationEngine:
         
         # Only consider pixels that are:
         # 1. SIGNIFICANTLY "Warm" (Earth score > 10)
-        # 2. NOT too bright (L < 135) - Relaxed to allow brighter clay potholes (12.jpg)
-        warm_mask = (earth_score > 10) & (l_channel < 135)
+        # 2. NOT too bright (L < 160) - Relaxed to capture light brown potholes (Sprint 3 User Feedback)
+        warm_mask = (earth_score > 10) & (l_channel < 160)
         
         # Calculate score only for warm AND dark-ish pixels
         # We require both warmth AND saturation

@@ -55,12 +55,15 @@ Transforms the camera's perspective view into a metric-accurate Bird's Eye View 
 *   **Perspective Transform**: Warps the road surface to a top-down view, ensuring that pixels correspond to uniform real-world units (e.g., 10 pixels = 1 cm).
 
 ### 3. Segmentation Engine (`segmentation_engine.py`)
-Identifies potholes using a multi-feature fusion approach.
-*   **Color Analysis**: Converts images to LAB color space and uses Z-score statistical thresholding to identify regions that deviate significantly from the median road color.
-*   **Texture Analysis**: Computes Local Binary Patterns (LBP) and calculates local variance using optimized vectorized operations. High-variance regions indicate rough pothole texture.
-*   **Edge Detection**: Uses Canny edge detection and dilation to find high-frequency boundaries typical of pavement breaks.
-*   **Fusion**: Combines masks with weighted voting (Color: 0.5, Texture: 0.25, Edge: 0.25).
-*   **Filtering**: Removes noise using morphological opening/closing and filters candidates based on area and circularity.
+Identifies potholes using a multi-feature fusion approach (Updated Sprint 3).
+*   **Color Analysis**: Explicitly targets "Earth" tones (Brown/Orange) using Lab color space and suppresses neutral "Road" colors (Grey). Includes a **Lightness Filter** (`L < 135`) to distinguish dark potholes from bright dirt roads.
+*   **Texture Analysis**: Computes Local Binary Patterns (LBP) and calculates local variance. High-variance regions indicate rough pothole texture.
+*   **Edge Density Heatmap**: Replaced simple edge detection with a density-based approach. Blurs Canny edges with a large kernel (101x101) to create a "Roughness Map," allowing massive fragmented potholes to be detected as single objects.
+*   **Fusion**: weighted voting (Color: 0.4, Texture: 0.2, Edge Density: 0.4).
+*   **Filtering**:
+    *   **Morphological**: Aggressive closing to merge fragments.
+    *   **Geometric**: Filters candidates based on area (Min: 300px, Max: 2,000,000px) and circularity.
+    *   **Shadow**: Boosts detection in very dark regions where color information is lost.
 
 ### 4. Measurement & Reporting (`pothole_pipeline.py` & `area_calculator.py`)
 Quantifies the detected potholes.
